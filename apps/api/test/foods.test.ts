@@ -66,13 +66,14 @@ it("pages reordered matches under the original sort and scope, and versions only
   });
   expect.soft(old.status).toBe(400);
 
+  // Tied products sort by ID. UUIDv7s generated in the same millisecond can arrive out of order.
+  const sameName = [ids.get("reordered1"), ids.get("reordered2")].sort();
+  const byName = [...sameName, ids.get("punctuation"), ids.get("exact")];
+  const byRecent = [...byName].sort();
   const query = vi.spyOn(t.pool, "query");
   try {
     for (const sort of ["name", "recent"]) {
-      const expected =
-        sort === "recent"
-          ? ["reordered1", "reordered2", "exact", "punctuation"]
-          : ["reordered1", "reordered2", "punctuation", "exact"];
+      const expected = sort === "recent" ? byRecent : byName;
       for (const limit of ["1", "10", "50"]) {
         let cursor: string | null = null;
         const found: string[] = [];
@@ -88,35 +89,33 @@ it("pages reordered matches under the original sort and scope, and versions only
           found.push(...page.body.items.map((row) => row.id));
           cursor = page.body.next_cursor;
         } while (cursor);
-        expect.soft(found).toEqual(expected.map((key) => ids.get(key)));
+        expect.soft(found).toEqual(expected);
       }
     }
   } finally {
     query.mockRestore();
   }
   for (const [text, expected] of [
-    ["  crackers   Amber rye rye  ", ["reordered1", "reordered2", "punctuation", "exact"]],
-    ["Вівсяні пластівці", ["translated"]],
+    ["  crackers   Amber rye rye  ", byName],
+    ["Вівсяні пластівці", [ids.get("translated")]],
   ] as const) {
     expect((await search({ q: text, sort: "name" })).body.items.map((row) => row.id)).toEqual(
-      expected.map((key) => ids.get(key)),
+      expected,
     );
   }
   const connected = await search({ q, scope: "connection", sort: "name", limit: "1" });
   expect(connected.status).toBe(200);
   const all = await search({ q, scope: "connection", sort: "name", limit: "50" });
-  expect(all.body.items.map((row) => row.id)).toEqual(
-    ["reordered1", "reordered2", "other", "punctuation", "exact"].map((key) => ids.get(key)),
-  );
+  expect(all.body.items.map((row) => row.id)).toEqual([
+    ...sameName,
+    ids.get("other"),
+    ids.get("punctuation"),
+    ids.get("exact"),
+  ]);
   expect(
     (await call(t, "GET", `/api/v1${root}?q=${encodeURIComponent(q)}`, { token: p.alice })).body,
   ).toMatchObject({
-    items: [
-      { id: ids.get("reordered1") },
-      { id: ids.get("reordered2") },
-      { id: ids.get("exact") },
-      { id: ids.get("punctuation") },
-    ],
+    items: byRecent.map((id) => ({ id })),
   });
   const connection = await t.pool.query<{ grant_id: string }>(
     "SELECT grant_id FROM connection_profiles WHERE account_id=$1",
