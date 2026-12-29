@@ -1,15 +1,14 @@
-import { createDb, runMigrations } from "../src/db/client.js";
-import { createPool } from "./db.js";
+import type { TestProject } from "vitest/node";
+import { createTestDatabase } from "./db.js";
 
-export default async function setup(): Promise<void> {
-  const pool = createPool();
+export default async function setup(project: TestProject) {
+  const { database, pool, drop } = await createTestDatabase("suite");
   try {
-    await pool.query(
-      "drop schema if exists public cascade; drop schema if exists drizzle cascade;",
-    );
-    await pool.query("create schema public");
-    await runMigrations(createDb(pool));
-  } finally {
     await pool.end();
+    project.provide("suiteDatabase", database);
+    return drop;
+  } catch (error) {
+    await drop();
+    throw error;
   }
 }

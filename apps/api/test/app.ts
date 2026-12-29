@@ -56,10 +56,9 @@ export interface TestApp {
 }
 
 export async function startApp(options: Partial<AppOptions> = {}, port = 0): Promise<TestApp> {
-  const pool = createPool();
+  const pool = options.pool ?? createPool();
   const firebase = new FakeFirebase();
-  const app = await createApp({
-    pool,
+  const config = {
     commit: "test-commit",
     logger: false,
     firebase,
@@ -77,20 +76,32 @@ export async function startApp(options: Partial<AppOptions> = {}, port = 0): Pro
     // Suites make many calls per user; OP-7's limit has its own test with a low value.
     rateLimitPerMinute: 100_000,
     ...options,
-  });
-  await app.listen(port, "127.0.0.1");
-  const url = await app.getUrl();
-  return {
-    url: url.replace("[::1]", "127.0.0.1"),
-    issuer: options.issuer ?? ISSUER,
     pool,
-    app,
-    firebase,
-    close: async () => {
-      await app.close();
-      await pool.end();
-    },
   };
+  let app: NestExpressApplication | undefined;
+  const close = async () => {
+    try {
+      await app?.close();
+    } finally {
+      await pool.end();
+    }
+  };
+  try {
+    app = await createApp(config);
+    await app.listen(port, "127.0.0.1");
+    const url = await app.getUrl();
+    return {
+      url: url.replace("[::1]", "127.0.0.1"),
+      issuer: config.issuer,
+      pool,
+      app,
+      firebase,
+      close,
+    };
+  } catch (error) {
+    await close();
+    throw error;
+  }
 }
 
 export interface Response<T = unknown> {

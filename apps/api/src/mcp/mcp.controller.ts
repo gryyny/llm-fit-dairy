@@ -10,7 +10,7 @@ import { createServer, type DiaryApi } from "./tools.js";
 const CHATGPT_ORIGINS = ["chatgpt.com", "chat.openai.com"];
 
 /** MC-1: tools call our own `/api/v1` on loopback with the caller's token, reusing its checks. */
-function loopbackApi(base: string, token: string): DiaryApi {
+export function loopbackApi(base: string, token: string): DiaryApi {
   return {
     async request(method, path, options = {}) {
       const url = new URL(`${base}${path}`);

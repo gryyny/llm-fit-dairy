@@ -26,6 +26,7 @@ import {
   lockFoodRegistry,
   entryRevision,
   pruneFoods,
+  withRecipePartials,
 } from "./records.js";
 import { loadTarget, loadWeight } from "./saved.controller.js";
 import * as s from "./schemas.js";
@@ -274,21 +275,30 @@ export class MealsController {
           merged.error.issues.map((i) => `${i.path.join(".")}: ${i.message}`).join("; "),
         );
       await checkReferences(tx, accountId, itemReferences([merged.data]));
+      const productId = merged.data.product_id ?? null;
+      const recipeId = merged.data.recipe_id ?? null;
+      const linkChanged = productId !== current.productId || recipeId !== current.recipeId;
+      const recipe = linkChanged && recipeId ? await loadRecipe(tx, accountId, recipeId) : null;
+      let foodRevisionId = current.foodRevisionId;
+      if (linkChanged)
+        foodRevisionId = recipe?.revision_id ?? (await entryRevision(tx, accountId, merged.data));
+      const snapshot = recipe
+        ? s.entry.parse(withRecipePartials(merged.data, recipe.partial_nutrients))
+        : merged.data;
       const [updated] = await tx
         .update(entries)
         .set({
-          ...itemRow(merged.data, current.position),
-          recipeId: merged.data.recipe_id ?? null,
-          foodRevisionId:
-            body.product_id !== undefined || body.recipe_id !== undefined
-              ? await entryRevision(tx, accountId, merged.data)
-              : current.foodRevisionId,
+          ...itemRow(snapshot, current.position),
+          recipeId,
+          foodRevisionId,
           version: current.version + 1,
           updatedAt: sql`now()`,
         })
         .where(eq(entries.id, entryId))
         .returning();
       if (!updated) throw notFound("Entry");
+      if (current.foodRevisionId !== null && current.foodRevisionId !== foodRevisionId)
+        await pruneFoods(tx);
       return { entry: entryView(updated), meal: await advanceMeal(tx, updated.mealId) };
     });
   }

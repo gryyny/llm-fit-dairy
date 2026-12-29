@@ -4,6 +4,7 @@ import { readdir, readFile } from "node:fs/promises";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 import { createServer } from "../src/mcp/tools.js";
+import { cases } from "./evals/cases.js";
 
 /**
  * MC-4 local readiness of the submission package against the documented submission limits. Portal
@@ -131,11 +132,17 @@ describe("submission package (MC-4)", () => {
     ].review.test_cases;
     expect(positive).toHaveLength(5);
     expect(negative).toHaveLength(3);
+    expect([...positive, ...negative].map(({ prompt }) => prompt)).toEqual(
+      cases.flatMap(({ packagePrompt }) => (packagePrompt ? [packagePrompt] : [])),
+    );
     const [client, server] = InMemoryTransport.createLinkedPair();
     const mcp = createServer({ request: () => Promise.reject(new Error("unused")) }, "unused");
     await mcp.connect(server);
     const listed = new Client({ name: "package-test", version: "1" });
     await listed.connect(client);
+    expect(listed.getServerVersion()?.version).toBe(
+      ((await json("plugin.json")) as Manifest).version,
+    );
     const tools = new Set((await listed.listTools()).tools.map((t) => t.name));
     await listed.close();
     const skill = await readFile(`${root}skills/food-diary/SKILL.md`, "utf8");
@@ -163,5 +170,45 @@ describe("submission package (MC-4)", () => {
     const description: unknown = JSON.parse(encoded);
     expect(typeof description).toBe("string");
     expect(typeof description === "string" && description.length >= 20).toBe(true);
+  });
+
+  it("explains retention, source choice and fallback continuation in the exported tool catalogue", async () => {
+    const [clientSide, serverSide] = InMemoryTransport.createLinkedPair();
+    const server = createServer({ request: () => Promise.reject(new Error("unused")) }, "unused");
+    const client = new Client({ name: "package-test", version: "1" });
+    try {
+      await server.connect(serverSide);
+      await client.connect(clientSide);
+      const { tools } = await client.listTools();
+      expect(tools).toHaveLength(26);
+      interface Field {
+        description?: string;
+        properties?: Record<string, Field>;
+        items?: Field;
+      }
+      const schema = (toolName: string) =>
+        tools.find(({ name }) => name === toolName)?.inputSchema as Field | undefined;
+      const save = schema("save_meal")?.properties;
+      const entry = save?.entries?.items?.properties;
+      expect(entry?.diary_only_reason?.description).toContain("underspecified recipe");
+      expect(entry?.food_ref?.description).toContain("client_ref");
+      expect(entry?.partial_nutrients?.description).toContain("lower bounds");
+      expect(save?.new_foods?.description).toContain("approved source");
+      const changes = schema("update_entry")?.properties?.changes;
+      expect(changes?.description).toContain("historical revision");
+      expect(changes?.properties?.diary_only_reason?.description).toContain(
+        "underspecified recipe",
+      );
+      expect(changes?.properties?.partial_nutrients?.description).toContain("clear");
+      expect(tools.find(({ name }) => name === "list_saved")?.description).toContain(
+        "fallback.next_cursor",
+      );
+      expect(tools.find(({ name }) => name === "read_food")?.description).toContain(
+        "source_profile_id",
+      );
+    } finally {
+      await client.close();
+      await server.close();
+    }
   });
 });

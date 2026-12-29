@@ -1,5 +1,6 @@
-import { afterAll, beforeAll, expect, it } from "vitest";
-import { startApp, type TestApp } from "./app.js";
+import { afterAll, beforeAll, expect, it, vi } from "vitest";
+import { cursorBinding, encodeCursor } from "../src/paging.js";
+import { call, startApp, type TestApp } from "./app.js";
 import { diary, estimate, setupProfiles, legacyProduct, type Setup } from "./diary-helpers.js";
 
 let t: TestApp;
@@ -22,6 +23,201 @@ interface Page {
   complete: boolean;
 }
 const root = () => `/profiles/${s.profileA}`;
+
+it("pages reordered matches under the original sort and scope, and versions only changed queries", async () => {
+  const p = await setupProfiles(t);
+  const root = `/profiles/${p.profileA}/foods`;
+  const seed = [
+    ["reordered1", "Amber rye crackers", p.profileA],
+    ["reordered2", "Amber rye crackers", p.profileA],
+    ["exact", "rye Amber crackers", p.profileA],
+    ["punctuation", "crackers, rye Amber", p.profileA],
+    ["distractor", "Amber cereal", p.profileA],
+    ["translated", "пластівці Вівсяні", p.profileA],
+    ["other", "Amber rye crackers B", p.profileB],
+    ["foreign", "Amber rye crackers C", p.carolProfile],
+  ] as const;
+  const ids = new Map<string, string>();
+  for (const [key, name, profile] of seed) ids.set(key, await legacyProduct(t, profile, name));
+  await t.pool.query("UPDATE products SET created_at='2030-04-15' WHERE id=ANY($1::uuid[])", [
+    [...ids.values()],
+  ]);
+  const search = (params: Record<string, string>) =>
+    diary<Page>(t, p.token, "GET", `${root}?${new URLSearchParams(params).toString()}`);
+  const q = "rye Amber crackers";
+  const legacyCursor = (text: string, key: string, name: string) =>
+    encodeCursor(
+      cursorBinding(p.profileA, ["foods", [p.profileA], "personal", text, "all", "name"]),
+      [name, "product", ids.get(key) ?? ""],
+    );
+  expect(
+    (
+      await search({
+        q: "Amber",
+        sort: "name",
+        cursor: legacyCursor("Amber", "distractor", "Amber cereal"),
+      })
+    ).status,
+  ).toBe(200);
+  const old = await search({
+    q,
+    sort: "name",
+    cursor: legacyCursor(q, "exact", "rye Amber crackers"),
+  });
+  expect.soft(old.status).toBe(400);
+
+  const query = vi.spyOn(t.pool, "query");
+  try {
+    for (const sort of ["name", "recent"]) {
+      const expected =
+        sort === "recent"
+          ? ["reordered1", "reordered2", "exact", "punctuation"]
+          : ["reordered1", "reordered2", "punctuation", "exact"];
+      for (const limit of ["1", "10", "50"]) {
+        let cursor: string | null = null;
+        const found: string[] = [];
+        do {
+          query.mockClear();
+          const page = await search({ q, sort, limit, ...(cursor ? { cursor } : {}) });
+          expect(page.status).toBe(200);
+          expect(
+            query.mock.calls.filter(([statement]) =>
+              JSON.stringify(statement).includes("WITH product_uses"),
+            ),
+          ).toHaveLength(1);
+          found.push(...page.body.items.map((row) => row.id));
+          cursor = page.body.next_cursor;
+        } while (cursor);
+        expect.soft(found).toEqual(expected.map((key) => ids.get(key)));
+      }
+    }
+  } finally {
+    query.mockRestore();
+  }
+  for (const [text, expected] of [
+    ["  crackers   Amber rye rye  ", ["reordered1", "reordered2", "punctuation", "exact"]],
+    ["Вівсяні пластівці", ["translated"]],
+  ] as const) {
+    expect((await search({ q: text, sort: "name" })).body.items.map((row) => row.id)).toEqual(
+      expected.map((key) => ids.get(key)),
+    );
+  }
+  const connected = await search({ q, scope: "connection", sort: "name", limit: "1" });
+  expect(connected.status).toBe(200);
+  const all = await search({ q, scope: "connection", sort: "name", limit: "50" });
+  expect(all.body.items.map((row) => row.id)).toEqual(
+    ["reordered1", "reordered2", "other", "punctuation", "exact"].map((key) => ids.get(key)),
+  );
+  expect(
+    (await call(t, "GET", `/api/v1${root}?q=${encodeURIComponent(q)}`, { token: p.alice })).body,
+  ).toMatchObject({
+    items: [
+      { id: ids.get("reordered1") },
+      { id: ids.get("reordered2") },
+      { id: ids.get("exact") },
+      { id: ids.get("punctuation") },
+    ],
+  });
+  const connection = await t.pool.query<{ grant_id: string }>(
+    "SELECT grant_id FROM connection_profiles WHERE account_id=$1",
+    [p.profileB],
+  );
+  expect(
+    (
+      await call(t, "DELETE", `/api/manage/connections/${connection.rows[0]?.grant_id ?? ""}`, {
+        token: p.bob,
+      })
+    ).status,
+  ).toBe(200);
+  expect(
+    (
+      await search({
+        q,
+        scope: "connection",
+        sort: "name",
+        cursor: connected.body.next_cursor ?? "",
+      })
+    ).status,
+  ).toBe(400);
+});
+
+it("binds escaped terms separately and keeps the full phrase beyond twelve distinct terms", async () => {
+  const p = await setupProfiles(t);
+  const search = (q: string) =>
+    diary<Page>(
+      t,
+      p.token,
+      "GET",
+      `/profiles/${p.profileA}/foods?${new URLSearchParams({ q, sort: "name" }).toString()}`,
+    );
+  const literals = await legacyProduct(t, p.profileA, "bar\\code and 20% and _plain");
+  await legacyProduct(t, p.profileA, "barXcode and 200 and Xplain");
+  const words = "one two three four five six seven eight nine ten eleven twelve";
+  const prefix = await legacyProduct(t, p.profileA, words);
+  const full = await legacyProduct(t, p.profileA, `${words} thirteen`);
+  expect((await search("_plain 20% bar\\code")).body.items.map((i) => i.id)).toEqual([literals]);
+  expect((await search(words.split(" ").reverse().join(" "))).body.items.map((i) => i.id)).toEqual([
+    prefix,
+    full,
+  ]);
+  expect((await search(`${words} thirteen`)).body.items.map((i) => i.id)).toEqual([full]);
+  expect((await search(`thirteen ${words}`)).body.items).toEqual([]);
+  const invalid = await legacyProduct(t, p.profileA, "Invalid stored code", "96385075");
+  expect((await search("96385075")).body.items.map((i) => i.id)).toEqual([invalid]);
+  expect((await search("38507")).body.items).toEqual([]);
+});
+
+it("continues translated-name fallback at recent ranks 18 and 28 and preserves kind fallback", async () => {
+  const p = await setupProfiles(t);
+  const path = `/profiles/${p.profileA}/foods`;
+  const ids = [];
+  for (let rank = 1; rank <= 35; rank++) {
+    const name =
+      rank === 18 ? "Вівсяні пластівці" : rank === 28 ? "Житні пластівці" : `Food ${rank}`;
+    ids.push(await legacyProduct(t, p.profileA, name));
+  }
+  await t.pool.query(
+    "UPDATE products p SET created_at='2030-04-16'::timestamptz - fixture.rank * interval '1 minute' FROM unnest($1::uuid[]) WITH ORDINALITY AS fixture(id,rank) WHERE p.id=fixture.id",
+    [ids],
+  );
+  const fallback = (q: string) =>
+    diary<Page & { fallback: Page & { query: Record<string, string>; reason: string } }>(
+      t,
+      p.token,
+      "GET",
+      `${path}?${new URLSearchParams({ food_kind: "product", q }).toString()}`,
+    );
+  const missed = await fallback("rolled oats");
+  expect(missed.body).toMatchObject({ complete: true, items: [], next_cursor: null });
+  const first = missed.body.fallback;
+  expect(first).toMatchObject({ reason: "name_may_be_in_another_language", complete: false });
+  expect(first.items.map((item) => item.id)).toEqual(ids.slice(0, 10));
+  let cursor = first.next_cursor;
+  const seen = first.items.map((item) => item.id);
+  for (let i = 0; i < 3; i++) {
+    expect(cursor).toBeTruthy();
+    const page = await diary<Page>(
+      t,
+      p.token,
+      "GET",
+      `${path}?${new URLSearchParams({
+        ...first.query,
+        cursor: cursor ?? "",
+        limit: "10",
+      }).toString()}`,
+    );
+    expect(page.status).toBe(200);
+    seen.push(...page.body.items.map((item) => item.id));
+    cursor = page.body.next_cursor;
+  }
+  expect(cursor).toBeNull();
+  expect(seen).toEqual(ids);
+  expect((await fallback("Вівсяні пластівці")).body.fallback).toMatchObject({
+    reason: "unclassified_or_other_kind",
+    query: { q: "Вівсяні пластівці" },
+    items: [{ id: ids[17] }],
+  });
+});
 
 it("offers bounded legacy and translated-name candidates only from permitted profiles", async () => {
   const p = await setupProfiles(t);

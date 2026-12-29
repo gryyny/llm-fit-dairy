@@ -8,7 +8,7 @@ import { randomUUID } from "node:crypto";
 import { createServer as createNetServer } from "node:net";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { call, CLIENT, startApp, type TestApp } from "./app.js";
-import { connect, ownProfile, setupProfiles } from "./diary-helpers.js";
+import { connect, diary, ownProfile, setupProfiles } from "./diary-helpers.js";
 import { connectCookie, decide } from "./oauth-flow.js";
 
 interface ToolResult {
@@ -481,6 +481,158 @@ describe("MCP over OAuth (MC-1, MC-2; local stand-in, not ChatGPT evidence)", ()
     }
   });
 
+  it("rejects append metadata without a write or replay result, and accepts a corrected retry", async () => {
+    const owner = t.firebase.token(`append-${randomUUID()}`);
+    const profileId = await ownProfile(t, owner);
+    const { token } = await connect(t, owner);
+    const client = await connectedClient(owner);
+    const definition = {
+      name: "Synthetic append food",
+      food_kind: "basic",
+      preparation: { state: "unspecified" },
+      provenance: { source: "estimate" },
+      basis_amount: 100,
+      basis_unit: "g",
+      nutrients: { energy_kcal: 200 },
+    };
+    const entries = [
+      {
+        name: "Synthetic portion",
+        quantity: 1,
+        unit: "g",
+        nutrients: {},
+        source: "estimate",
+        note: "",
+        diary_only_reason: "one_off_restaurant",
+      },
+    ];
+    const reset = () => ({
+      profile_id: profileId,
+      request_id: randomUUID(),
+      entries,
+    });
+    const root = `/profiles/${profileId}`;
+    try {
+      const missingDate = await callTool(client, "save_meal", reset());
+      expect(missingDate.isError).toBe(true);
+      const initial = await callTool(client, "save_meal", {
+        ...reset(),
+        diary_date: "2030-04-16",
+        label: "Breakfast",
+        note: "Synthetic",
+      });
+      expect(initial.isError).toBeFalsy();
+      const meal = initial.structuredContent?.meal as { id: string; version: number };
+      const saved = await callTool(client, "save_product", {
+        ...definition,
+        request_id: randomUUID(),
+      });
+      expect(saved.isError).toBeFalsy();
+      const owned = saved.structuredContent?.product as { id: string };
+      const path = `${root}/meals/${meal.id}/entries`;
+      const readState = async () => ({
+        meal: (await t.pool.query("SELECT * FROM meals WHERE id=$1", [meal.id])).rows,
+        entries: (await t.pool.query("SELECT * FROM entries WHERE meal_id=$1", [meal.id])).rows,
+        products: (await t.pool.query("SELECT * FROM products WHERE account_id=$1", [profileId]))
+          .rows,
+        replays: (
+          await t.pool.query("SELECT * FROM request_results WHERE account_id=$1", [profileId])
+        ).rows,
+      });
+      const before = await readState();
+      const cases = [
+        { diary_date: "2030-04-17" },
+        { label: null },
+        { note: null },
+        { diary_date: "2030-04-17", label: "Other", note: "Other" },
+      ];
+      const appendEntries = [
+        {
+          name: definition.name,
+          quantity: 25,
+          unit: "g",
+          nutrients: { energy_kcal: 50 },
+          source: "estimate",
+          note: "",
+          product_id: owned.id,
+        },
+        {
+          name: "Synthetic new food",
+          quantity: 50,
+          unit: "g",
+          nutrients: { energy_kcal: 100 },
+          source: "estimate",
+          note: "",
+          food_ref: "new",
+        },
+      ];
+      const newFoods = [
+        {
+          type: "product",
+          client_ref: "new",
+          definition: { ...definition, name: "Synthetic new food" },
+        },
+      ];
+      const append = { ...reset(), meal_id: meal.id, entries: appendEntries, new_foods: newFoods };
+      for (const fields of cases) {
+        expect(
+          (
+            await diary(t, token, "POST", path, {
+              entries: appendEntries,
+              new_foods: newFoods,
+              ...fields,
+            })
+          ).status,
+        ).toBe(400);
+        const rejected = await callTool(client, "save_meal", { ...append, ...fields });
+        expect.soft(rejected).toMatchObject({
+          isError: true,
+          structuredContent: {
+            code: "invalid_input",
+          },
+        });
+        expect.soft(rejected.structuredContent?.message).toContain("update_meal");
+      }
+      expect((await callTool(client, "save_meal", { ...append, diary_date: null })).isError).toBe(
+        true,
+      );
+      expect(await readState()).toEqual(before);
+      const added = await callTool(client, "save_meal", append);
+      expect(added.isError).toBeFalsy();
+      expect(added.structuredContent?.created_entry_ids).toHaveLength(2);
+      expect(added.structuredContent?.retained_foods).toMatchObject([
+        { client_ref: "new", outcome: "created" },
+      ]);
+      expect(added.structuredContent?.meal).toMatchObject({
+        version: meal.version + 1,
+        label: "Breakfast",
+        note: "Synthetic",
+        entries: [
+          { name: "Synthetic portion" },
+          { product_id: owned.id, quantity: 25 },
+          { name: "Synthetic new food", quantity: 50 },
+        ],
+      });
+      expect(await callTool(client, "save_meal", append)).toEqual(added);
+      const stale = await callTool(client, "update_meal", {
+        profile_id: profileId,
+        request_id: randomUUID(),
+        meal_id: meal.id,
+        version: meal.version,
+        label: "Stale edit",
+      });
+      expect(stale.structuredContent).toMatchObject({ code: "version_conflict" });
+      const { tools } = await client.listTools();
+      const schema = tools.find(({ name }) => name === "save_meal")?.inputSchema;
+      expect(schema).toMatchObject({ additionalProperties: false });
+      const fields = schema?.properties as Record<string, { description?: string }> | undefined;
+      for (const key of ["diary_date", "label", "note"])
+        expect(fields?.[key]?.description).toContain("new meal");
+    } finally {
+      await client.close();
+    }
+  });
+
   it("persists partial recipes through atomic MCP logging, replay, fresh sessions and website reads", async () => {
     const owner = t.firebase.token(`recipe-${randomUUID()}`, "Synthetic recipe owner");
     const profileId = await ownProfile(t, owner);
@@ -607,6 +759,91 @@ describe("MCP over OAuth (MC-1, MC-2; local stand-in, not ChatGPT evidence)", ()
         expect(again.structuredContent?.meal).toMatchObject({
           entries: [{ partial_nutrients: ["fibre_g"] }],
         });
+        const detached = await callTool(fresh, "save_meal", {
+          profile_id: profileId,
+          request_id: randomUUID(),
+          diary_date: "2026-08-03",
+          entries: [
+            {
+              ...item,
+              diary_only_reason: "insufficient_recipe_details",
+              nutrients: { fibre_g: 0, salt_g: 1 },
+              partial_nutrients: ["salt_g"],
+            },
+            {
+              ...item,
+              diary_only_reason: "insufficient_recipe_details",
+              nutrients: { fibre_g: 2 },
+            },
+            { ...item, diary_only_reason: "insufficient_recipe_details", nutrients: {} },
+          ],
+        });
+        expect(detached.isError).toBeFalsy();
+        const detachedMeal = detached.structuredContent?.meal as {
+          entries: { id: string; version: number }[];
+        };
+        const [zero, clear, unknown] = detachedMeal.entries;
+        if (!zero || !clear || !unknown) throw new Error("Missing synthetic portions");
+        const relink = (
+          entry: typeof zero,
+          changes: Record<string, unknown>,
+          version = entry.version,
+        ) =>
+          callTool(fresh, "update_entry", {
+            profile_id: profileId,
+            request_id: randomUUID(),
+            entry_id: entry.id,
+            version,
+            changes,
+          });
+        const linked = await relink(zero, { recipe_id: recipeId });
+        expect(linked.structuredContent?.entry).toMatchObject({
+          recipe_id: recipeId,
+          diary_only_reason: null,
+          nutrients: { fibre_g: 0, salt_g: 1 },
+          partial_nutrients: ["salt_g", "fibre_g"],
+        });
+        const invalidClear = await relink(zero, { nutrients: { fibre_g: null } }, 2);
+        expect(invalidClear.structuredContent).toMatchObject({ code: "invalid_input" });
+        expect(
+          (
+            await relink(
+              zero,
+              { recipe_id: recipeId, nutrients: { fibre_g: null }, partial_nutrients: ["salt_g"] },
+              2,
+            )
+          ).structuredContent?.entry,
+        ).toMatchObject({
+          nutrients: { salt_g: 1 },
+          partial_nutrients: ["salt_g"],
+        });
+        for (const [entry, changes] of [
+          [clear, { nutrients: { fibre_g: null } }],
+          [unknown, {}],
+        ] as const) {
+          expect(
+            (await relink(entry, { recipe_id: recipeId, partial_nutrients: [], ...changes }))
+              .structuredContent?.entry,
+          ).toMatchObject({
+            recipe_id: recipeId,
+            nutrients: {},
+            partial_nutrients: [],
+          });
+        }
+        const appended = await callTool(fresh, "save_meal", {
+          profile_id: profileId,
+          request_id: randomUUID(),
+          meal_id: meal.id,
+          entries: [
+            { ...item, recipe_id: recipeId, nutrients: { fibre_g: 0 }, partial_nutrients: [] },
+          ],
+        });
+        expect(appended.structuredContent?.meal).toMatchObject({
+          entries: [
+            { partial_nutrients: ["fibre_g"] },
+            { nutrients: { fibre_g: 0 }, partial_nutrients: ["fibre_g"] },
+          ],
+        });
       } finally {
         await fresh.close();
       }
@@ -617,7 +854,18 @@ describe("MCP over OAuth (MC-1, MC-2; local stand-in, not ChatGPT evidence)", ()
         { token: owner },
       );
       expect(website.body).toMatchObject({
-        days: [{ meals: [{ entries: [{ partial_nutrients: ["fibre_g"] }] }] }],
+        days: [
+          {
+            meals: [
+              {
+                entries: [
+                  { partial_nutrients: ["fibre_g"] },
+                  { nutrients: { fibre_g: 0 }, partial_nutrients: ["fibre_g"] },
+                ],
+              },
+            ],
+          },
+        ],
       });
       expect(
         (
@@ -763,6 +1011,147 @@ describe("MCP over OAuth (MC-1, MC-2; local stand-in, not ChatGPT evidence)", ()
       expect(bobs.structuredContent?.items).toHaveLength(1);
     } finally {
       await bob.close();
+    }
+  });
+
+  it("atomically logs a chosen shared food for the destination and checks source membership again", async () => {
+    const p = await setupProfiles(t);
+    const client = new Client({ name: "shared-meal-test", version: "1" });
+    await client.connect(
+      new StreamableHTTPClientTransport(new URL(`${issuer}/mcp`), {
+        requestInit: { headers: { Authorization: `Bearer ${p.token}` } },
+      }),
+    );
+    try {
+      const source = await callTool(client, "save_product", {
+        profile_id: p.profileB,
+        request_id: randomUUID(),
+        name: "Synthetic B cereal",
+        food_kind: "product",
+        preparation: { state: "unspecified" },
+        provenance: { source: "estimate" },
+        basis_amount: 100,
+        basis_unit: "g",
+        nutrients: { energy_kcal: 400 },
+        note: "Synthetic source-only note",
+        recognition_description: "Synthetic B recognition",
+      });
+      expect(source.isError).toBeFalsy();
+      const product = source.structuredContent?.product as {
+        id: string;
+        food_id: string;
+        revision_id: string;
+      };
+      expect(
+        (
+          await callTool(client, "list_saved", {
+            profile_id: p.profileA,
+            record_type: "foods",
+            q: "B cereal",
+          })
+        ).structuredContent?.items,
+      ).toEqual([]);
+      const shared = await callTool(client, "list_saved", {
+        profile_id: p.profileA,
+        record_type: "foods",
+        q: "B cereal",
+        scope: "connection",
+      });
+      expect(shared.structuredContent?.items).toMatchObject([
+        { id: product.id, source_profile_id: p.profileB },
+      ]);
+      expect(JSON.stringify(shared)).not.toContain("Synthetic source-only note");
+      const read = await callTool(client, "read_food", {
+        profile_id: p.profileB,
+        record_type: "products",
+        record_id: product.id,
+      });
+      expect(read.structuredContent?.product).toMatchObject({
+        note: "Synthetic source-only note",
+        revision_id: product.revision_id,
+      });
+      const body = {
+        profile_id: p.profileA,
+        request_id: randomUUID(),
+        diary_date: "2030-04-16",
+        entries: [
+          {
+            name: "Synthetic A cereal",
+            quantity: 30,
+            unit: "g",
+            nutrients: { energy_kcal: 120 },
+            source: "estimate",
+            note: "",
+            food_ref: "selected",
+          },
+        ],
+        new_foods: [
+          {
+            type: "link",
+            client_ref: "selected",
+            definition: {
+              record_type: "products",
+              source_profile_id: p.profileB,
+              record_id: product.id,
+              name: "Synthetic A cereal",
+            },
+          },
+        ],
+      };
+      const logged = await callTool(client, "save_meal", body);
+      expect(logged.isError).toBeFalsy();
+      expect(await callTool(client, "save_meal", body)).toEqual(logged);
+      const [link] = logged.structuredContent?.retained_foods as {
+        id: string;
+        food_id: string;
+        revision_id: string;
+      }[];
+      expect(link).toMatchObject({ food_id: product.food_id, revision_id: product.revision_id });
+      expect(link?.id).not.toBe(product.id);
+      const website = (profile: string, token: string) =>
+        call(t, "GET", `/api/v1/profiles/${profile}/foods`, { token });
+      const [a, b] = await Promise.all([website(p.profileA, p.alice), website(p.profileB, p.bob)]);
+      expect(a.body).toMatchObject({ items: [{ id: link?.id, recognition_description: null }] });
+      expect(b.body).toMatchObject({ items: [{ id: product.id }] });
+      expect((await website(p.profileB, p.alice)).status).toBe(403);
+      expect(
+        (
+          await call(t, "GET", `/api/v1/profiles/${p.profileA}/products/${link?.id ?? ""}`, {
+            token: p.alice,
+          })
+        ).body,
+      ).toMatchObject({ product: { note: null, preferred_record_ids: [] } });
+      const membership = await t.pool.query<{ grant_id: string }>(
+        "SELECT grant_id FROM connection_profiles WHERE account_id=$1",
+        [p.profileB],
+      );
+      expect(
+        (
+          await call(t, "DELETE", `/api/manage/connections/${membership.rows[0]?.grant_id ?? ""}`, {
+            token: p.bob,
+          })
+        ).status,
+      ).toBe(200);
+      const attempt = { ...body, request_id: randomUUID() };
+      expect((await callTool(client, "save_meal", attempt)).structuredContent).toMatchObject({
+        code: "profile_not_available",
+      });
+      expect(
+        (await t.pool.query("SELECT id FROM meals WHERE account_id=$1", [p.profileA])).rowCount,
+      ).toBe(1);
+      expect(
+        (await t.pool.query("SELECT id FROM meals WHERE account_id=$1", [p.profileB])).rowCount,
+      ).toBe(0);
+      expect(
+        (
+          await t.pool.query("SELECT request_id FROM request_results WHERE request_id=$1", [
+            attempt.request_id,
+          ])
+        ).rowCount,
+      ).toBe(0);
+      expect((await website(p.profileA, p.alice)).body).toEqual(a.body);
+    } finally {
+      await client.close();
     }
   });
 });

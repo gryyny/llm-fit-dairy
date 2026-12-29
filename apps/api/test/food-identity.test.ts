@@ -243,6 +243,82 @@ describe("exact reusable-food identity", () => {
 });
 
 describe("shared definitions and private links", () => {
+  it.each(["none", "diary", "library", "recipe"] as const)(
+    "collects a displaced pin according to the remaining %s reference",
+    async (remaining) => {
+      const p = await setupProfiles(t);
+      const root = `/profiles/${p.profileA}`;
+      const original = await diary<Saved>(t, p.token, "POST", `${root}/products`, {
+        ...food,
+        barcode: null,
+      });
+      const replacement = await diary<Saved>(t, p.token, "POST", `${root}/products`, {
+        ...food,
+        name: "Replacement",
+        barcode: null,
+      });
+      expect([original.status, replacement.status]).toEqual([201, 201]);
+      const previous = original.body.product;
+      const next = replacement.body.product;
+      const snapshot = estimate("Synthetic detached portion", 100, { product_id: previous.id });
+      const logged = await diary<{ meal: { entries: { id: string }[] } }>(
+        t,
+        p.token,
+        "POST",
+        `${root}/meals`,
+        {
+          diary_date: "2030-04-16",
+          entries: remaining === "diary" ? [snapshot, snapshot] : [snapshot],
+        },
+      );
+      expect(logged.status).toBe(201);
+      const entry = logged.body.meal.entries[0];
+      if (!entry) throw new Error("Missing synthetic portion");
+      if (remaining === "library") {
+        expect(
+          (
+            await diary(t, p.token, "POST", `/profiles/${p.profileB}/foods/link`, {
+              source_profile_id: p.profileA,
+              record_type: "products",
+              record_id: previous.id,
+              name: "Shared copy",
+            })
+          ).status,
+        ).toBe(201);
+      }
+      if (remaining === "recipe") {
+        expect(
+          (
+            await diary(t, p.token, "POST", `${root}/recipes`, {
+              name: "Synthetic live recipe",
+              servings: 1,
+              nutrients: { energy_kcal: 100 },
+              ingredients: [snapshot],
+            })
+          ).status,
+        ).toBe(201);
+      }
+      expect(
+        (await diary(t, p.token, "DELETE", `${root}/products/${previous.id}?version=1`)).status,
+      ).toBe(200);
+      const facts = () =>
+        t.pool.query("SELECT id FROM food_definitions WHERE id=$1", [previous.food_id]);
+      expect((await facts()).rows).toHaveLength(1);
+      const patched = await diary(t, p.token, "PATCH", `${root}/entries/${entry.id}?version=1`, {
+        product_id: next.id,
+      });
+      expect(patched.status).toBe(200);
+      expect(patched.body).toMatchObject({
+        entry: {
+          product_id: next.id,
+          food_revision_id: next.revision_id,
+          nutrients: { energy_kcal: 100 },
+        },
+      });
+      expect((await facts()).rows).toHaveLength(remaining === "none" ? 0 : 1);
+    },
+  );
+
   it("converges concurrent profiles, retains conflicting revisions and never shares private fields", async () => {
     const people = await setupProfiles(t);
     const root = (id: string) => `/profiles/${id}`;
@@ -493,6 +569,23 @@ describe("shared definitions and private links", () => {
     ).rows;
     expect(ingredients).toHaveLength(1);
     expect(JSON.stringify(ingredients)).not.toContain("Private");
+    const changedSource = await diary<{ recipe: { revision_id: string } }>(
+      t,
+      people.token,
+      "PUT",
+      `${a}/recipes/${recipe.id}?version=1`,
+      {
+        name: "Synthetic corrected soup",
+        servings: 3,
+        nutrients: { energy_kcal: 420 },
+        ingredients: [estimate("Synthetic vegetable", 420, { product_id: product.id })],
+      },
+    );
+    expect(changedSource.status).toBe(200);
+    expect(changedSource.body.recipe.revision_id).not.toBe(recipe.revision_id);
+    expect((await diary(t, people.token, "GET", `${b}/recipes/${retained.id}`)).body).toEqual(
+      read.body,
+    );
     expect((await call(t, "DELETE", "/api/manage/me", { token: people.alice })).status).toBe(200);
     const bob = await connect(t, people.bob);
     const still = await diary<{ recipe: Recipe }>(
@@ -553,6 +646,75 @@ describe("shared definitions and private links", () => {
         ])
       ).rows,
     ).toEqual([]);
+  });
+
+  it("keeps a recipe's ingredient pin when the destination owns a different product revision", async () => {
+    const p = await setupProfiles(t);
+    const a = `/profiles/${p.profileA}`;
+    const b = `/profiles/${p.profileB}`;
+    const ingredient = await diary<Saved>(t, p.token, "POST", `${b}/products`, food);
+    const conflicting = await diary<Saved>(t, p.token, "POST", `${a}/products`, {
+      ...food,
+      nutrients: { energy_kcal: 210 },
+      note: "Synthetic private destination note",
+    });
+    const source = ingredient.body.product;
+    const destination = conflicting.body.product;
+    expect([ingredient.status, conflicting.status]).toEqual([201, 201]);
+    expect(destination.food_id).toBe(source.food_id);
+    expect(destination.revision_id).not.toBe(source.revision_id);
+    const recipe = await diary<{ recipe: { id: string; revision_id: string } }>(
+      t,
+      p.token,
+      "POST",
+      `${b}/recipes`,
+      {
+        name: "Synthetic four-serving recipe",
+        servings: 4,
+        nutrients: { energy_kcal: 400 },
+        ingredients: [
+          estimate("Synthetic ingredient", 400, {
+            product_id: source.id,
+            note: "Synthetic source-only ingredient note",
+          }),
+        ],
+      },
+    );
+    expect(recipe.status).toBe(201);
+    const logged = await diary<{
+      retained_foods: { id: string; revision_id: string }[];
+    }>(t, p.token, "POST", `${a}/meals`, {
+      diary_date: "2030-04-16",
+      entries: [estimate("Synthetic portion", 100, { food_ref: "selected" })],
+      new_foods: [
+        {
+          type: "link",
+          client_ref: "selected",
+          definition: {
+            source_profile_id: p.profileB,
+            record_type: "recipes",
+            record_id: recipe.body.recipe.id,
+            name: "Synthetic shared recipe",
+          },
+        },
+      ],
+    });
+    expect(logged.status).toBe(201);
+    const linked = logged.body.retained_foods[0];
+    expect(linked).toMatchObject({ revision_id: recipe.body.recipe.revision_id });
+    expect((await diary(t, p.token, "GET", `${a}/products/${destination.id}`)).body).toMatchObject({
+      product: {
+        revision_id: destination.revision_id,
+        version: 1,
+        note: "Synthetic private destination note",
+      },
+    });
+    const read = await diary(t, p.token, "GET", `${a}/recipes/${linked?.id ?? ""}`);
+    expect(read.body).toMatchObject({
+      recipe: {
+        ingredients: [{ food_revision_id: source.revision_id, product_id: null, note: "" }],
+      },
+    });
   });
 
   it("requires retention, accepts only the two diary exceptions and rolls back failed shared links", async () => {

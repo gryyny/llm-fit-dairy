@@ -38,7 +38,8 @@ Read [README.md](README.md) for the current phase, then [product-spec.md](docs/p
 ## Commands
 
 - Node `^22.22.2 || ^24.15.0 || >=26` (jsdom's range; the image uses 22.23.4) and pnpm 10.28 (`corepack enable`). Install with `pnpm install`; CI uses `--frozen-lockfile`.
-- Tests need PostgreSQL 16 at `TEST_DATABASE_URL` (default `postgres://diary:diary@127.0.0.1:5432/diary_test`); the test setup drops and recreates that database's `public` schema. The test role also needs `CREATEDB` for isolated pre-change migration upgrade tests; those temporary databases are removed afterward.
+- Tests require an explicit loopback PostgreSQL 16 `TEST_DATABASE_URL` with username, port, a `diary_…` database and a dedicated role with `CREATEDB`. Use a disposable service. The suite, migration tests and offline scenarios create and remove their own temporary databases. The configured database is for administration only.
+- Offline diary evaluations: Run `pnpm --filter @food-diary/api test test/evals/graders.test.ts test/evals/offline.test.ts`; the full gate includes these tests and requires no model or subscription.
 - `pnpm check` is the gate; its parts are `pnpm format:check`, `pnpm lint`, `pnpm typecheck`, `pnpm knip`, `pnpm test` and `pnpm build`. `pnpm format` rewrites formatting.
 - Schema changes: edit `apps/api/src/db/schema.ts`, run `pnpm --filter @food-diary/api db:generate` and review the SQL in `apps/api/drizzle/`. Migrations run at app start.
 - Local stack: copy `.env.example` to `.env` with local values, then `docker compose up -d --build`; `docker compose down` keeps the volumes.

@@ -93,6 +93,8 @@ async function foodPage(
   query: z.infer<typeof foodsQuery>,
 ) {
   const profiles = `{${profileIds.join(",")}}`;
+  const terms = query.q ? [...new Set(query.q.split(/\s+/u))] : [];
+  const allTerms = terms.length >= 2 && terms.length <= 12;
   const binding = cursorBinding(accountId, [
     "foods",
     profileIds,
@@ -100,6 +102,7 @@ async function foodPage(
     query.q ?? null,
     query.food_kind,
     query.sort,
+    ...(allTerms ? ["all-terms-v1"] : []),
   ]);
   const after = query.cursor
     ? decodeCursor(
@@ -109,6 +112,14 @@ async function foodPage(
       )
     : null;
   const order = query.sort === "name" ? sql`name COLLATE "C",type,id` : sql`sort_at DESC,type,id`;
+  const textMatch = allTerms
+    ? sql.join(
+        terms.map((term) => sql`search_text ILIKE ${contains(term)}`),
+        sql` AND `,
+      )
+    : query.q
+      ? sql`search_text ILIKE ${contains(query.q)}`
+      : null;
   const continuation = !after
     ? sql``
     : query.sort === "name"
@@ -139,7 +150,7 @@ async function foodPage(
       ${query.sort === "name" ? sql`name` : sql`extract(epoch FROM sort_at)::text`} AS sort_key
     FROM foods WHERE true
       ${query.food_kind === "all" ? sql`` : query.food_kind === "unclassified" ? sql`AND food_kind IS NULL` : sql`AND food_kind=${query.food_kind}`}
-      ${query.q ? sql`AND (search_text ILIKE ${contains(query.q)} OR barcode=${query.q} OR gtin_key=${gtinKey(query.q)})` : sql``}
+      ${query.q ? sql`AND ((${textMatch}) OR barcode=${query.q} OR gtin_key=${gtinKey(query.q)})` : sql``}
       ${continuation} ORDER BY ${order} LIMIT ${query.limit + 1}`);
   const rows = result.rows.slice(0, query.limit);
   const last = rows.at(-1);

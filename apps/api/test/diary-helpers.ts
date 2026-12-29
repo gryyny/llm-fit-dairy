@@ -83,11 +83,18 @@ export interface Setup {
 }
 
 /** Synthetic people: Alice connects and Bob joins her connection; Carol connects on her own. */
-export async function setupProfiles(t: TestApp): Promise<Setup> {
+export async function setupProfiles(
+  t: TestApp,
+  names: readonly [string, string, string] = [
+    "Synthetic Alice",
+    "Synthetic Bob",
+    "Synthetic Carol",
+  ],
+): Promise<Setup> {
   const run = randomUUID();
-  const alice = t.firebase.token(`alice-${run}`, "Synthetic Alice");
-  const bob = t.firebase.token(`bob-${run}`, "Synthetic Bob");
-  const carol = t.firebase.token(`carol-${run}`, "Synthetic Carol");
+  const alice = t.firebase.token(`alice-${run}`, names[0]);
+  const bob = t.firebase.token(`bob-${run}`, names[1]);
+  const carol = t.firebase.token(`carol-${run}`, names[2]);
   const { token } = await connect(t, alice);
   await join(t, token, bob);
   return {

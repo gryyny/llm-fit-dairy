@@ -40,6 +40,9 @@ const foodPreparation = z
   .refine(
     (p) => p.state !== "other" || p.description !== null,
     "other preparation requires a description",
+  )
+  .describe(
+    "Match the preparation actually used. as_sold is the packaged form, as_published the selected catalogue form; describe other preparation.",
   );
 const foodProvenance = z.discriminatedUnion("source", [
   z.strictObject({ source: z.literal("label"), label }),
@@ -93,11 +96,13 @@ function sourceRule(item: ItemFields, ctx: z.RefinementCtx) {
   }
 }
 
+export const diaryOnlyReasonDescription =
+  "Use only for a one-off restaurant dish or an underspecified recipe. An identifiable reusable basic or packaged product needs its existing link or a new food reference.";
 const diaryOnlyReason = z.enum(["one_off_restaurant", "insufficient_recipe_details"]);
 const entryShape = {
   ...itemShape,
   recipe_id: uuid.nullable().optional(),
-  diary_only_reason: diaryOnlyReason.nullable().optional(),
+  diary_only_reason: diaryOnlyReason.nullable().optional().describe(diaryOnlyReasonDescription),
 };
 export const entry = z
   .strictObject(entryShape)
@@ -164,7 +169,12 @@ export const recipe = z.strictObject({
 
 const clientRef = z.string().regex(/^[A-Za-z0-9_-]{1,64}$/);
 export const loggingEntry = z
-  .strictObject({ ...entryShape, food_ref: clientRef.optional() })
+  .strictObject({
+    ...entryShape,
+    food_ref: clientRef
+      .optional()
+      .describe("The client_ref of the selected new_foods definition for this entry."),
+  })
   .superRefine(sourceRule)
   .refine(
     (e) =>
@@ -173,14 +183,21 @@ export const loggingEntry = z
     "each entry needs one existing food ID, food_ref, or diary_only_reason",
   );
 const loggingIngredient = z
-  .strictObject({ ...itemShape, food_ref: clientRef.optional() })
+  .strictObject({
+    ...itemShape,
+    food_ref: clientRef
+      .optional()
+      .describe("A client_ref for a new product or a link to a product, never a recipe."),
+  })
   .superRefine(sourceRule)
   .refine(
     (i) => [i.product_id, i.food_ref].filter((id) => id != null).length === 1,
     "each retained ingredient needs product_id or food_ref",
   );
 export const linkFood = z.strictObject({
-  source_profile_id: uuid,
+  source_profile_id: uuid.describe(
+    "The approved source profile from the selected list_saved food result.",
+  ),
   record_type: z.enum(["products", "recipes"]),
   record_id: uuid,
   name: text(200),
@@ -204,7 +221,10 @@ export const newFoods = z
       }),
     ]),
   )
-  .max(100);
+  .max(100)
+  .describe(
+    "Definitions used by this meal, each with a unique client_ref. Use type=link for a selected approved source.",
+  );
 export const addEntries = z.strictObject({
   entries: z.array(loggingEntry).min(1).max(100),
   new_foods: newFoods.optional(),

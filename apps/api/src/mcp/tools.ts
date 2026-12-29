@@ -11,6 +11,7 @@ import {
   bodyPatch,
   profileName,
   target,
+  diaryOnlyReasonDescription,
 } from "../diary/schemas.js";
 
 interface ApiResult {
@@ -81,7 +82,7 @@ const item = {
     .array(z.enum(NUTRIENT_KEYS))
     .optional()
     .describe(
-      "Nutrients whose numeric value is only a lower bound because a contribution is missing. Omit entirely unknown values.",
+      "Numeric lower bounds with missing contributions. Omit unknown values; to clear a marked value, also remove its marker.",
     ),
   source: z
     .enum(["label", "dataset", "estimate"])
@@ -102,7 +103,8 @@ const entry = z.strictObject({
   diary_only_reason: z
     .enum(["one_off_restaurant", "insufficient_recipe_details"])
     .nullable()
-    .optional(),
+    .optional()
+    .describe(diaryOnlyReasonDescription),
 });
 const bound = z.strictObject({
   value: z.number().nonnegative().optional(),
@@ -191,7 +193,7 @@ const profileList = z.object({
 });
 
 export function createServer(api: DiaryApi, resourceMetadata: string): McpServer {
-  const server = new McpServer({ name: "food-diary", version: "2.3.0" });
+  const server = new McpServer({ name: "food-diary", version: "2.4.0" });
   const done = (res: ApiResult, extra?: Record<string, unknown>) =>
     result(res, resourceMetadata, extra);
 
@@ -344,28 +346,47 @@ export function createServer(api: DiaryApi, resourceMetadata: string): McpServer
     {
       title: "Log a meal",
       description:
-        "Logs a new meal with entries, or adds entries to an existing meal when meal_id is given. Every entry needs one existing product_id/recipe_id, food_ref, or diary_only_reason (one_off_restaurant/insufficient_recipe_details). Supply new_foods with product/recipe definitions or type=link to reuse an authorized shared definition. Recipe ingredients need product_id or food_ref. Definitions, personal links and entries save atomically. Report success and retention only from the returned record.",
+        "Logs a new meal or appends via meal_id. Keep independently specified foods separate; log a recipe portion once. Each entry uses one owned food ID, food_ref or diary_only_reason. Definitions, links and entries save atomically. Confirm the returned entries and links; use created_entry_ids to identify an append's new items.",
       inputSchema: z.strictObject({
         profile_id: profileId,
         request_id: requestId,
         meal_id: z.uuid().optional().describe("Add to this existing meal instead of creating one."),
-        diary_date: isoDate.optional().describe("Required for a new meal."),
-        label: z.string().min(1).max(100).nullable().optional().describe("e.g. Breakfast"),
-        note: z.string().max(4000).nullable().optional(),
+        diary_date: isoDate
+          .optional()
+          .describe("Local date, YYYY-MM-DD. Required for a new meal; omit on append."),
+        label: z
+          .string()
+          .min(1)
+          .max(100)
+          .nullable()
+          .optional()
+          .describe("Label for a new meal only, e.g. Breakfast."),
+        note: z.string().max(4000).nullable().optional().describe("Note for a new meal only."),
         entries: z.array(loggingEntry).min(1).max(100),
         new_foods: newFoods.optional(),
       }),
       annotations: ADD,
       _meta,
     },
-    async ({ profile_id, request_id, meal_id, entries, new_foods, ...meal }) =>
-      inProfile(profile_id, (d) =>
+    async ({ profile_id, request_id, meal_id, entries, new_foods, ...meal }) => {
+      if (meal_id && ("diary_date" in meal || "label" in meal || "note" in meal))
+        return done({
+          ok: false,
+          status: 400,
+          body: {
+            code: "invalid_input",
+            message:
+              "Omit diary_date, label and note when appending entries. Use a separate versioned update_meal to change those fields.",
+          },
+        });
+      return inProfile(profile_id, (d) =>
         meal_id
           ? write("POST", `${d}/meals/${encodeURIComponent(meal_id)}/entries`, request_id, {
               body: { entries, new_foods },
             })
           : write("POST", `${d}/meals`, request_id, { body: { ...meal, entries, new_foods } }),
-      ),
+      );
+    },
   );
 
   server.registerTool(
@@ -417,7 +438,10 @@ export function createServer(api: DiaryApi, resourceMetadata: string): McpServer
                 "Only the nutrients that change; others are kept. null clears a value to unknown.",
               ),
           })
-          .partial(),
+          .partial()
+          .describe(
+            "To switch between a product and a recipe, pass the new ID and set the old opposite ID to null. Repeating the same link preserves its historical revision.",
+          ),
       }),
       annotations: CHANGE,
       _meta,
@@ -550,10 +574,14 @@ export function createServer(api: DiaryApi, resourceMetadata: string): McpServer
     {
       title: "List saved records",
       description:
-        "Use record_type=foods for a compact personal library first; scope=connection searches foods of profiles already joined to this connection and returns source_profile_id for read_food/link_food. It never searches unapproved profiles. On a name miss, fallback contains bounded candidates, not confirmed matches; inspect brand/barcode and page its query before concluding absence. q matches names or exact barcode/eligible GTIN; food_kind=unclassified finds older foods without inferring metadata. Use all when classification is uncertain. Supports recent/name sorting; read_food opens full details. Also lists products/recipes, targets (newest first; kind and effective_on filter) or weights (from/to filter). For a current target, use its kind, effective_on and limit=1. Paged.",
+        "For foods, search the personal library first. scope=connection includes this profile and other approved profiles. Prefer the destination's link and use source_profile_id to read a chosen source. q matches all terms for 2–12 distinct words or an exact barcode/eligible GTIN. Start with food_kind=all when unsure. Top-level complete applies to direct results only. Inspect fallback candidates and continue with the same profile, record_type=foods, fallback.query and fallback.next_cursor, then each page's cursor. Restart from page one if a cursor is rejected. Refine or browse without q if direct hits are unsuitable. For a current target use kind, effective_on and limit=1.",
       inputSchema: z.strictObject({
         profile_id: profileId,
-        record_type: z.enum(["foods", "products", "recipes", "targets", "weights"]),
+        record_type: z
+          .enum(["foods", "products", "recipes", "targets", "weights"])
+          .describe(
+            "Foods supports name/recent sorting and kind filters including unclassified. Targets are newest first; weights support from/to.",
+          ),
         scope: z
           .enum(["personal", "connection"])
           .optional()
@@ -625,7 +653,7 @@ export function createServer(api: DiaryApi, resourceMetadata: string): McpServer
     {
       title: "Read a saved food",
       description:
-        "Read one selected reusable food, including its full nutrients, evidence and recipe ingredients. Search list_saved(record_type=foods) first.",
+        "Read one selected reusable food with its full nutrients, evidence and recipe ingredients. For a shared candidate use its source_profile_id as profile_id and plural record_type: products or recipes.",
       inputSchema: z.strictObject({
         profile_id: profileId,
         record_type: z.enum(["products", "recipes"]),

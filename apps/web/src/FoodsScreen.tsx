@@ -1,6 +1,14 @@
 import type { User } from "firebase/auth";
 import { useEffect, useState } from "react";
-import { api, useLoad, type Page, type Product, type Recipe, type FoodSummary } from "./api.js";
+import {
+  api,
+  ApiError,
+  useLoad,
+  type Page,
+  type Product,
+  type Recipe,
+  type FoodSummary,
+} from "./api.js";
 import { formatAmount, NUTRIENTS, nutrientLabel } from "./totals.js";
 import { useLocale, localeTag } from "./i18n.js";
 import type { Translate } from "./messages.js";
@@ -39,15 +47,34 @@ export function FoodsScreen({
       const items: FoodSummary[] = [];
       let cursor: string | null = null;
       let complete = false;
+      let restarted = false;
       for (let i = 0; i < pages; i++) {
         const params = new URLSearchParams({ limit: "50", food_kind: kind, sort });
         if (query) params.set("q", query);
         if (cursor) params.set("cursor", cursor);
-        const page = await api<Page<FoodSummary>>(
-          user,
-          "GET",
-          `/api/v1/profiles/${profileId}/foods?${params.toString()}`,
-        );
+        let page: Page<FoodSummary>;
+        try {
+          page = await api<Page<FoodSummary>>(
+            user,
+            "GET",
+            `/api/v1/profiles/${profileId}/foods?${params.toString()}`,
+          );
+        } catch (error) {
+          if (
+            !cursor ||
+            restarted ||
+            !(error instanceof ApiError) ||
+            error.status !== 400 ||
+            error.code !== "invalid_input"
+          )
+            throw error;
+          // A continuation can expire between pages. Read the same query from the start.
+          restarted = true;
+          items.length = 0;
+          cursor = null;
+          i = -1;
+          continue;
+        }
         items.push(...page.items);
         cursor = page.next_cursor;
         complete = page.complete;

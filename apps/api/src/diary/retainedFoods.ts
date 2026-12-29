@@ -9,6 +9,7 @@ import {
   lockFoodRegistry,
   entryRevision,
   retainProduct,
+  withRecipePartials,
 } from "./records.js";
 import { entry, type Entry, type LoggingEntry, type NewFoods } from "./schemas.js";
 import type { DiaryContext } from "../access/guards.js";
@@ -110,15 +111,13 @@ export async function retainFoods(
     const food = food_ref === undefined ? undefined : retained.get(food_ref);
     if (food_ref !== undefined && !food) throw invalidInput("food_ref has not been resolved");
     const recipeId = food?.type === "recipe" ? food.id : snapshot.recipe_id;
-    const inherited = (recipeId ? (recipePartial.get(recipeId) ?? []) : []).filter(
-      (key) => snapshot.nutrients[key] !== undefined,
-    );
-    const partial = [...new Set([...(snapshot.partial_nutrients ?? []), ...inherited])];
-    return entry.parse({
+    const resolved = {
       ...snapshot,
-      partial_nutrients: partial,
       ...(food ? { [food.type === "product" ? "product_id" : "recipe_id"]: food.id } : {}),
-    });
+    };
+    return entry.parse(
+      recipeId ? withRecipePartials(resolved, recipePartial.get(recipeId) ?? []) : resolved,
+    );
   };
   for (const food of definitions) {
     if (food.type !== "recipe") continue;

@@ -6,6 +6,7 @@ import {
   foodRevisions,
   type ProductFacts,
   type RecipeFacts,
+  type NutrientKey,
   recipeIngredients,
   products,
   recipes,
@@ -322,6 +323,18 @@ export async function entryRevision(tx: Tx, accountId: string, item: Entry) {
     return (await loadProduct(tx, accountId, item.product_id))?.revision_id ?? null;
   if (item.recipe_id) return (await loadRecipe(tx, accountId, item.recipe_id))?.revision_id ?? null;
   return null;
+}
+
+export function withRecipePartials(item: Entry, inherited: readonly NutrientKey[]): Entry {
+  return {
+    ...item,
+    partial_nutrients: [
+      ...new Set([
+        ...(item.partial_nutrients ?? []),
+        ...inherited.filter((key) => item.nutrients[key] !== undefined),
+      ]),
+    ],
+  };
 }
 
 export async function linkSharedFood(tx: Tx, caller: DiaryContext, body: z.infer<typeof linkFood>) {

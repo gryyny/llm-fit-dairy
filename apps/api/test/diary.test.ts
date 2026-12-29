@@ -23,6 +23,7 @@ interface Entry {
   catalogue_record_id: number | null;
   product_id: string | null;
   recipe_id: string | null;
+  food_revision_id: string | null;
   label: { basis_amount: number; basis_unit: string; nutrients: Record<string, number> } | null;
   version: number;
 }
@@ -101,6 +102,271 @@ beforeAll(async () => {
 afterAll(() => t.close());
 
 describe("persistence and corrections (server side)", () => {
+  it("requires explicit cross-type clearing, inherits replacement markers and can intentionally unlink", async () => {
+    const root = A();
+    const createProduct = (path: string) =>
+      diary<{ product: { id: string; revision_id: string } }>(
+        t,
+        s.token,
+        "POST",
+        `${path}/products`,
+        {
+          name: "Synthetic relink ingredient",
+          food_kind: "basic",
+          preparation: { state: "unspecified" },
+          provenance: { source: "estimate" },
+          basis_amount: 100,
+          basis_unit: "g",
+          nutrients: {},
+        },
+      );
+    const {
+      body: { product },
+    } = await createProduct(root);
+    const {
+      body: { product: foreign },
+    } = await createProduct(B());
+    const createRecipe = (markers: string[]) =>
+      diary<{ recipe: { id: string; revision_id: string } }>(
+        t,
+        s.token,
+        "POST",
+        `${root}/recipes`,
+        {
+          name: "Synthetic relink recipe",
+          servings: 1,
+          nutrients: { energy_kcal: 100, fibre_g: 2, salt_g: 0 },
+          partial_nutrients: markers,
+          ingredients: [
+            estimate("Synthetic ingredient", 100, {
+              product_id: product.id,
+              nutrients: { energy_kcal: 100, fibre_g: 2, salt_g: 0 },
+              partial_nutrients: markers,
+            }),
+          ],
+        },
+      );
+    const {
+      body: { recipe },
+    } = await createRecipe(["fibre_g"]);
+    const {
+      body: { recipe: replacement },
+    } = await createRecipe(["fibre_g", "salt_g"]);
+    const original = await diary<{ meal: Meal }>(t, s.token, "POST", `${root}/meals`, {
+      diary_date: "2030-04-15",
+      entries: [
+        estimate("Synthetic relink portion", 100, {
+          product_id: product.id,
+          nutrients: { energy_kcal: 100, fibre_g: 1, salt_g: 0 },
+        }),
+      ],
+    });
+    const initial = original.body.meal.entries[0];
+    if (!initial) throw new Error("Missing synthetic relink portion");
+    const change = (version: number, patch: unknown, requestId?: string) =>
+      diary<{ entry: Entry; meal: { version: number } }>(
+        t,
+        s.token,
+        "PATCH",
+        `${root}/entries/${initial.id}?version=${version}`,
+        patch,
+        requestId,
+      );
+    const requestId = randomUUID();
+    expect((await change(1, { recipe_id: recipe.id }, requestId)).status).toBe(400);
+    expect((await change(1, { product_id: foreign.id }, requestId)).status).toBe(400);
+    expect(
+      (
+        await change(
+          1,
+          {
+            recipe_id: recipe.id,
+            product_id: null,
+            diary_only_reason: "insufficient_recipe_details",
+          },
+          requestId,
+        )
+      ).status,
+    ).toBe(400);
+    expect((await day(s.token, s.profileA, "2030-04-15")).meals).toEqual([original.body.meal]);
+    const attached = await change(1, { recipe_id: recipe.id, product_id: null }, requestId);
+    expect(attached.body).toMatchObject({
+      entry: {
+        recipe_id: recipe.id,
+        product_id: null,
+        food_revision_id: recipe.revision_id,
+        partial_nutrients: ["fibre_g"],
+        nutrients: initial.nutrients,
+        version: 2,
+      },
+      meal: { version: 2 },
+    });
+    expect(
+      (await change(2, { recipe_id: replacement.id, partial_nutrients: [] })).body,
+    ).toMatchObject({
+      entry: {
+        recipe_id: replacement.id,
+        food_revision_id: replacement.revision_id,
+        partial_nutrients: ["fibre_g", "salt_g"],
+        nutrients: initial.nutrients,
+        version: 3,
+      },
+    });
+    expect((await change(3, { product_id: product.id })).status).toBe(400);
+    expect((await change(3, { product_id: product.id, recipe_id: null })).body).toMatchObject({
+      entry: {
+        product_id: product.id,
+        recipe_id: null,
+        food_revision_id: product.revision_id,
+        nutrients: initial.nutrients,
+        version: 4,
+      },
+    });
+    expect((await change(4, { product_id: null })).body).toMatchObject({
+      entry: {
+        product_id: null,
+        recipe_id: null,
+        food_revision_id: null,
+        diary_only_reason: null,
+        nutrients: initial.nutrients,
+        version: 5,
+      },
+    });
+  });
+
+  it.each(["product", "recipe"] as const)(
+    "keeps a historical %s pin through routine edits and library deletion",
+    async (kind) => {
+      const root = A();
+      const product = await diary<{ product: { id: string; revision_id: string } }>(
+        t,
+        s.token,
+        "POST",
+        `${root}/products`,
+        {
+          name: "Synthetic grain",
+          food_kind: "basic",
+          preparation: { state: "unspecified" },
+          provenance: { source: "estimate" },
+          basis_amount: 100,
+          basis_unit: "g",
+          nutrients: { energy_kcal: 200 },
+        },
+      );
+      expect(product.status).toBe(201);
+      const recipe = {
+        name: "Synthetic recipe",
+        servings: 2,
+        nutrients: { energy_kcal: 200 },
+        ingredients: [estimate("Synthetic grain", 200, { product_id: product.body.product.id })],
+      };
+      const template =
+        kind === "product"
+          ? product.body.product
+          : (
+              await diary<{ recipe: { id: string; revision_id: string } }>(
+                t,
+                s.token,
+                "POST",
+                `${root}/recipes`,
+                recipe,
+              )
+            ).body.recipe;
+      const link = { [`${kind}_id`]: template.id };
+      const created = await diary<{ meal: Meal }>(t, s.token, "POST", `${root}/meals`, {
+        diary_date: "2030-04-16",
+        entries: [0, 1, 2, 3].map((n) =>
+          estimate(`Synthetic portion ${n}`, 100, {
+            ...link,
+            nutrients: { energy_kcal: 100, salt_g: 0 },
+          }),
+        ),
+      });
+      expect(created.status).toBe(201);
+      const replaced = await diary<Record<typeof kind, { revision_id: string }>>(
+        t,
+        s.token,
+        "PUT",
+        `${root}/${kind}s/${template.id}?version=1`,
+        {
+          ...(kind === "recipe"
+            ? recipe
+            : {
+                name: "Synthetic grain",
+                food_kind: "basic",
+                preparation: { state: "unspecified" },
+                provenance: { source: "estimate" },
+                basis_amount: 100,
+                basis_unit: "g",
+              }),
+          nutrients: { energy_kcal: 210 },
+        },
+      );
+      expect(replaced.status).toBe(200);
+      expect(replaced.body[kind].revision_id).not.toBe(template.revision_id);
+      const [repeated, redundant, omitted, detached] = created.body.meal.entries;
+      if (!repeated || !redundant || !omitted || !detached)
+        throw new Error("Missing synthetic portions");
+      const corrections = [
+        [repeated, link],
+        [redundant, { [kind === "product" ? "recipe_id" : "product_id"]: null }],
+        [omitted, {}],
+      ] as const;
+      const persisted: Entry[] = [];
+      for (const [index, [entry, fields]] of corrections.entries()) {
+        const requestId = randomUUID();
+        const path = `${root}/entries/${entry.id}?version=1`;
+        const body = { ...fields, quantity: 2, nutrients: { energy_kcal: 190 } };
+        const result = await diary<{ entry: Entry; meal: Meal }>(
+          t,
+          s.token,
+          "PATCH",
+          path,
+          body,
+          requestId,
+        );
+        expect(result.status).toBe(200);
+        expect.soft(result.body.entry).toMatchObject({
+          ...link,
+          food_revision_id: template.revision_id,
+          quantity: 2,
+          nutrients: { energy_kcal: 190, salt_g: 0 },
+          version: 2,
+        });
+        expect(result.body.meal.version).toBe(index + 2);
+        expect(
+          (await day(s.token, s.profileA, "2030-04-16")).meals
+            .find((meal) => meal.id === created.body.meal.id)
+            ?.entries.at(-1),
+        ).toEqual(detached);
+        expect((await diary(t, s.token, "PATCH", path, body, requestId)).body).toEqual(result.body);
+        persisted.push(result.body.entry);
+      }
+      expect(
+        (await diary(t, s.token, "DELETE", `${root}/${kind}s/${template.id}?version=2`)).status,
+      ).toBe(200);
+      const corrected = await diary<{ entry: Entry }>(
+        t,
+        s.token,
+        "PATCH",
+        `${root}/entries/${detached.id}?version=1`,
+        { product_id: null, recipe_id: null, note: "Synthetic correction" },
+      );
+      expect(corrected.status).toBe(200);
+      expect.soft(corrected.body.entry).toMatchObject({
+        product_id: null,
+        recipe_id: null,
+        food_revision_id: template.revision_id,
+        nutrients: { energy_kcal: 100, salt_g: 0 },
+      });
+      expect(
+        (await day(s.token, s.profileA, "2030-04-16")).meals
+          .find((meal) => meal.id === created.body.meal.id)
+          ?.entries.slice(0, 3),
+      ).toEqual(persisted.map((entry) => ({ ...entry, product_id: null, recipe_id: null })));
+    },
+  );
+
   it("stores a meal with each entry's single source and note, and reads back the same values", async () => {
     const created = await diary<{ meal: Meal }>(t, s.token, "POST", `${A()}/meals`, {
       diary_date: "2026-03-01",

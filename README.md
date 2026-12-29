@@ -25,7 +25,7 @@ corepack enable
 pnpm install --frozen-lockfile
 ```
 
-`pnpm check` runs formatting, ESLint, typechecking, unused-code checks, tests and both production builds. API integration tests require a dedicated PostgreSQL 16 database; **the test setup drops and recreates its schemas**. Set `TEST_DATABASE_URL` to a disposable test database before running the gate. See [AGENTS.md](AGENTS.md#commands) for commands and database requirements.
+`pnpm check` runs formatting, ESLint, typechecking, unused-code checks, tests and both production builds. Use an explicit `TEST_DATABASE_URL` for a disposable PostgreSQL 16 service on loopback. Include a username, port and a database named with the `diary_` prefix. The role needs `CREATEDB`. Tests migrate fresh temporary databases and remove them after use. See [AGENTS.md](AGENTS.md#commands) for commands and database requirements.
 
 For a local application stack, copy `.env.example` to `.env`, supply your own configuration and protected Firebase service-account file, then run `docker compose up -d --build`. Keep real configuration, imported archives, browser authentication state and database backups out of Git.
 

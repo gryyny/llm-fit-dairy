@@ -7,9 +7,11 @@ import pg from "pg";
 import { migrate } from "drizzle-orm/node-postgres/migrator";
 import { expect, it } from "vitest";
 import { createDb, runMigrations } from "../src/db/client.js";
-import { createPool } from "./db.js";
+import { createPool, disposableDatabaseUrl } from "./db.js";
 import { retainProduct } from "../src/diary/records.js";
 import { product as productSchema } from "../src/diary/schemas.js";
+import { startApp } from "./app.js";
+import { connect, diary } from "./diary-helpers.js";
 
 it.each([9, 11, 12, 13])(
   "upgrades migration %i without changing IDs, snapshots, notes or cached responses",
@@ -18,9 +20,7 @@ it.each([9, 11, 12, 13])(
     const database = `diary_migration_${randomUUID().replaceAll("-", "")}`;
     const source = fileURLToPath(new URL("../drizzle", import.meta.url));
     const folder = await mkdtemp(join(tmpdir(), "diary-migrations-"));
-    const url = new URL(
-      process.env.TEST_DATABASE_URL ?? "postgres://diary:diary@127.0.0.1:5432/diary_test",
-    );
+    const url = disposableDatabaseUrl(process.env.TEST_DATABASE_URL);
     url.pathname = `/${database}`;
     const pool = new pg.Pool({ connectionString: url.toString() });
     try {
@@ -39,9 +39,10 @@ it.each([9, 11, 12, 13])(
         { length: 8 },
         () => randomUUID(),
       );
+      const firebaseUid = randomUUID();
       await pool.query(
         "INSERT INTO users (id,firebase_uid,display_name) VALUES ($1,$2,'Synthetic migration')",
-        [user, randomUUID()],
+        [user, firebaseUid],
       );
       await pool.query(
         "INSERT INTO accounts (id,owner_user_id,display_name) VALUES ($1,$2,'Synthetic migration')",
@@ -150,6 +151,11 @@ it.each([9, 11, 12, 13])(
         );
         const entryBefore = (await pool.query("SELECT * FROM entries WHERE id=$1", [recipeEntryId]))
           .rows;
+        const unmarked = randomUUID();
+        await pool.query(
+          "INSERT INTO entries (id,meal_id,account_id,position,name,quantity,unit,nutrients,source,note,recipe_id) VALUES ($1,$2,$3,3,'Synthetic unmarked portion',0.5,'recipe','{\"energy_kcal\":200,\"fibre_g\":1}','estimate','Synthetic legacy note',$4)",
+          [unmarked, meal, profile, recipeId],
+        );
         const personalBefore = (
           await pool.query(
             "SELECT id,account_id,name,note,recognition_description,preferred_record_ids,version,created_at,updated_at FROM products WHERE id=ANY($1::uuid[]) ORDER BY id",
@@ -233,6 +239,37 @@ it.each([9, 11, 12, 13])(
           expect(
             (await pool.query("SELECT * FROM catalogue_record WHERE id=$1", [recordId])).rows,
           ).toEqual(sourceBefore);
+          const legacy = () =>
+            pool.query(
+              "SELECT nutrients,partial_nutrients,food_revision_id FROM entries WHERE id=$1",
+              [unmarked],
+            );
+          const preserved = [
+            {
+              nutrients: { energy_kcal: 200, fibre_g: 1 },
+              partial_nutrients: [],
+              food_revision_id: recipeId,
+            },
+          ];
+          expect((await legacy()).rows).toEqual(preserved);
+          const app = await startApp({ pool: new pg.Pool({ connectionString: url.toString() }) });
+          try {
+            const { token } = await connect(app, app.firebase.token(firebaseUid));
+            const corrected = await diary(
+              app,
+              token,
+              "PATCH",
+              `/profiles/${profile}/entries/${unmarked}?version=1`,
+              {
+                recipe_id: recipeId,
+                note: "Synthetic unrelated edit",
+              },
+            );
+            expect(corrected.status).toBe(200);
+            expect((await legacy()).rows).toEqual(preserved);
+          } finally {
+            await app.close();
+          }
           const adopted = await db.transaction((tx) =>
             retainProduct(
               tx,

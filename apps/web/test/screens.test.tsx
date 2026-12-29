@@ -803,6 +803,82 @@ it("keeps Foods filters and an open detail sheet while switching language", asyn
   expect(calls.every((c) => c.method === "GET")).toBe(true);
 });
 
+it("restarts a rejected Foods continuation once without mixing pages or changing the search", async () => {
+  const summary = (id: string, name: string) => ({
+    type: "product",
+    id,
+    name,
+    brand: null,
+    variant: null,
+    basis_amount: 100,
+    basis_unit: "g",
+    servings: null,
+    energy_kcal: 370,
+  });
+  const requests: (string | null)[] = [];
+  let useNewQuery = false;
+  routes["GET /api/v1/profiles/p1/foods"] = (call) => {
+    const params = new URL(call.path, "https://diary.test").searchParams;
+    if (params.get("q") !== "пластівці Вівсяні")
+      return Response.json({ items: [], complete: true, next_cursor: null });
+    const cursor = params.get("cursor");
+    requests.push(cursor);
+    if (cursor === "previous-version") {
+      useNewQuery = true;
+      return Response.json(
+        { code: "invalid_input", message: "cursor does not belong to this account and query" },
+        { status: 400 },
+      );
+    }
+    if (cursor === "current-version")
+      return Response.json({
+        items: [summary("second", "Вівсяні пластівці 2")],
+        complete: true,
+        next_cursor: null,
+      });
+    return Response.json({
+      items: useNewQuery
+        ? [summary("first", "Вівсяні пластівці 1")]
+        : [summary("old", "Stale page")],
+      complete: false,
+      next_cursor: useNewQuery ? "current-version" : "previous-version",
+    });
+  };
+  render(
+    <LocaleProvider initialLocale="uk">
+      <FoodsScreen user={userFor("uid-a")} profileId="p1" signIn={() => undefined} />
+    </LocaleProvider>,
+  );
+  const input = container.querySelector<HTMLInputElement>("input[type=search]");
+  if (!input) throw new Error("Missing foods search");
+  click("Базові");
+  act(() => {
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")?.set?.call(
+      input,
+      "пластівці Вівсяні",
+    );
+    input.dispatchEvent(new Event("input", { bubbles: true }));
+  });
+  await until(() => text().includes("Stale page"));
+  click("Показати ще");
+  await until(() => text().includes("Вівсяні пластівці 2"));
+  expect([...container.querySelectorAll(".row b")].map((row) => row.textContent)).toEqual([
+    "Вівсяні пластівці 1",
+    "Вівсяні пластівці 2",
+  ]);
+  expect(requests).toEqual([null, null, "previous-version", null, "current-version"]);
+  expect(input.value).toBe("пластівці Вівсяні");
+  expect(container.querySelector("button[aria-pressed=true]")?.textContent).toBe("Базові");
+  expect(
+    calls.every(
+      ({ method, token, path }) =>
+        method === "GET" &&
+        token === "Bearer id:uid-a" &&
+        path.startsWith("/api/v1/profiles/p1/foods"),
+    ),
+  ).toBe(true);
+});
+
 it.each(["product", "recipe"] as const)(
   "refreshes the open %s's basis together with its nutrients",
   async (type) => {

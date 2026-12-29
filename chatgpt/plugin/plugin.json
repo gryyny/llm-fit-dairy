@@ -1,7 +1,7 @@
 {
   "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
   "name": "food-diary",
-  "version": "2.3.0",
+  "version": "2.4.0",
   "description": "Keep a food diary in ChatGPT: log meals, automatically retain reusable foods and recipes, and keep optional body details, agreed goals and weights for the profiles that joined.",
   "author": {
     "name": "Andrii Hrynchuk",
