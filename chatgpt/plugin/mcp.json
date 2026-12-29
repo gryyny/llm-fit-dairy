@@ -8,6 +8,8 @@
         "com.openai": {
           "auth": {
             "type": "oauth",
+            "authorizationUrl": "https://gryyny.duckdns.org/oauth/authorize",
+            "tokenUrl": "https://gryyny.duckdns.org/oauth/token",
             "client": {
               "mode": "provided",
               "clientId": "chatgpt",

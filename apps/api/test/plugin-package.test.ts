@@ -113,7 +113,17 @@ describe("submission package (MC-4)", () => {
       url: `${HOST}/mcp`,
       extensions: {
         "com.openai": {
-          auth: { type: "oauth", client: { mode: "provided", clientId: "chatgpt" } },
+          auth: {
+            type: "oauth",
+            authorizationUrl: `${HOST}/oauth/authorize`,
+            tokenUrl: `${HOST}/oauth/token`,
+            client: {
+              mode: "provided",
+              clientId: "chatgpt",
+              tokenEndpointAuthMethod: "client_secret_basic",
+            },
+            baseScopes: ["diary"],
+          },
         },
       },
     });
